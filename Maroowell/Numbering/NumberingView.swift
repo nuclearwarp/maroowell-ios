@@ -1,6 +1,7 @@
 import SwiftUI
 import Foundation
 import UIKit
+import OSLog
 
 struct NumberingView: View {
     let session: AppSession
@@ -22,6 +23,9 @@ struct NumberingView: View {
     @State private var selectedMonth = ""
     @State private var isLoading = false
     @State private var activeAlert: NumberingAlertState?
+    @State private var submission: Submission = .editing
+    @State private var formErrors: [String: String] = [:]
+    private static let log = Logger(subsystem: "com.maroowell.app", category: "Numbering")
 
     private let client = SupabaseService.shared.client
 
@@ -34,26 +38,32 @@ struct NumberingView: View {
                         .padding(.vertical, 8)
                 }
 
-                switch mode {
-                case .menu:
-                    menu
-                case .numbering:
-                    requestForm(returnLabel: false)
-                case .returnLabel:
-                    requestForm(returnLabel: true)
-                case .history:
-                    historyView
+                if submission.isEditing {
+                    switch mode {
+                    case .menu:
+                        menu.disabled(isLoading)
+                    case .numbering:
+                        requestForm(returnLabel: false)
+                    case .returnLabel:
+                        requestForm(returnLabel: true)
+                    case .history:
+                        historyView
+                    }
+                } else {
+                    submissionPanel
                 }
             }
             .padding(.horizontal, 14)
             .padding(.top, 8)
             .padding(.bottom, 28)
         }
+        .id(submission.isEditing)
+        .navigationBarBackButtonHidden(submission.isBusy)
         .background(MaroowellTheme.background)
         .navigationTitle("채번")
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            if contexts.isEmpty || loadedContextDate != koreaToday() {
+            if submission.isEditing && (contexts.isEmpty || loadedContextDate != koreaToday()) {
                 await loadContexts()
             }
         }
@@ -61,7 +71,7 @@ struct NumberingView: View {
             if newMode == .numbering { fillWaybillFromClipboard() }
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
+            if newPhase == .active, submission.isEditing, !isLoading {
                 if loadedContextDate != koreaToday() {
                     mode = .menu
                     forms = [:]
@@ -83,24 +93,59 @@ struct NumberingView: View {
                     message: Text(message),
                     dismissButton: .cancel(Text("확인"))
                 )
-            case .confirm:
-                return Alert(
-                    title: Text(mode == .returnLabel ? "반품 송장 출력 요청" : "채번 요청"),
-                    message: Text(confirmMessage),
-                    primaryButton: .cancel(Text("취소")),
-                    secondaryButton: .default(Text("제출")) {
-                        Task { await submitCurrentRequest() }
-                    }
-                )
-            case .success:
-                return Alert(
-                    title: Text("요청 완료"),
-                    message: Text("요청을 제출하고 채번 이력에 저장했습니다."),
-                    dismissButton: .default(Text("확인")) {
-                        mode = .menu
-                    }
-                )
             }
+        }
+    }
+
+    // Render confirmation and progress here instead of presenting a second
+    // system alert while the first alert is still dismissing.
+    @ViewBuilder
+    private var submissionPanel: some View {
+        let title = mode == .returnLabel ? "반품 송장 출력 요청" : "채번 요청"
+        VStack(alignment: .leading, spacing: 18) {
+            Text(title).font(.title3.bold())
+            switch submission {
+            case .editing:
+                EmptyView()
+            case .confirm(let prepared):
+                Text(prepared.summary).lineSpacing(6)
+                HStack(spacing: 12) {
+                    Button("취소") {
+                        guard case .confirm = submission else { return }
+                        submission = .editing
+                    }
+                        .buttonStyle(.bordered)
+                    Button("제출") { beginSubmission() }
+                        .buttonStyle(.borderedProminent)
+                }
+                .controlSize(.large)
+            case .sending:
+                ProgressView("캠프에 접수 중입니다…")
+                    .frame(maxWidth: .infinity)
+            case .saving:
+                ProgressView("캠프 접수 완료 · 앱 이력 저장 중입니다…")
+                    .frame(maxWidth: .infinity)
+            case .result(let outcome):
+                Text(outcome.title).font(.headline)
+                Text(outcome.message).font(.subheadline)
+                if outcome == .rejected { directFormLink }
+                Button(outcome == .rejected ? "입력 내용 확인" : "목록으로") {
+                    if outcome != .rejected { mode = .menu }
+                    submission = .editing
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    @ViewBuilder
+    private var directFormLink: some View {
+        if let ctx = currentContext, let url = URL(string: normalizeFormURL(ctx.formKey)),
+           url.scheme == "https", url.host == "docs.google.com" || url.host == "forms.gle" {
+            Link("캠프 양식 직접 열기", destination: url)
         }
     }
 
@@ -131,7 +176,7 @@ struct NumberingView: View {
             menuCard(
                 asset: "numbering_history",
                 title: "채번 데이터 확인",
-                subtitle: "정산월별 나의 채번/반품 송장 요청 이력"
+                subtitle: "정산월별 나의 채번 요청 이력"
             ) {
                 Task { await loadHistory() }
             }
@@ -193,20 +238,42 @@ struct NumberingView: View {
             sectionHeader(returnLabel ? "반품 송장 출력 요청" : "채번 요청")
 
             fieldCard("오늘 입차 라우트") {
-                Picker("오늘 입차 라우트", selection: $selectedContext) {
+                Picker("오늘 입차 라우트", selection: Binding(
+                    get: { selectedContext },
+                    set: { index in
+                        selectedContext = index
+                        syncSelectedContext(returnLabel: returnLabel)
+                    }
+                )) {
                     ForEach(Array(contexts.enumerated()), id: \.offset) { index, item in
                         Text("\(item.camp) · \(item.route) · \(waveName(item.wave))")
                             .tag(index)
                     }
                 }
                 .pickerStyle(.menu)
-                .onChange(of: selectedContext) { _, _ in
-                    syncSelectedContext(returnLabel: returnLabel)
-                }
             }
 
-            fieldCard("기사님 아이디") {
-                TextField("기사 ID", text: $driverID)
+            if let ctx = currentContext, let form = forms[ctx.formKey] {
+                requestFields(returnLabel: returnLabel, useName: returnLabel ? form.returnIsName : form.driverIsName)
+                directFormLink.font(.footnote)
+            } else {
+                Text(currentContext.flatMap { formErrors[$0.formKey] } ?? "캠프 양식 정보를 불러올 수 없습니다.")
+                    .foregroundStyle(.red)
+                directFormLink
+                Button("다시 불러오기") {
+                    Task { await openRequest(returnLabel: returnLabel, index: selectedContext) }
+                }
+                .disabled(isLoading)
+            }
+        }
+        .disabled(isLoading)
+    }
+
+    @ViewBuilder
+    private func requestFields(returnLabel: Bool, useName: Bool) -> some View {
+        Group {
+            fieldCard(useName ? "기사님 이름" : "기사님 아이디") {
+                TextField(useName ? "기사 이름" : "기사 ID", text: $driverID)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
@@ -239,7 +306,7 @@ struct NumberingView: View {
             fieldCard("요청 모바일 캠프") {
                 Picker("요청 모바일 캠프", selection: $mobileCamp) {
                     ForEach(currentMobileOptions(returnLabel: returnLabel), id: \.self) { value in
-                        Text(value).tag(value)
+                        Text(value.isEmpty ? "캠프를 선택하세요" : value).tag(value)
                     }
                 }
                 .pickerStyle(.menu)
@@ -253,22 +320,15 @@ struct NumberingView: View {
             }
 
             Button {
-                guard !isLoading else { return }
-                guard validate(returnLabel: returnLabel) else { return }
-                activeAlert = .confirm
+                prepareSubmission(returnLabel: returnLabel)
             } label: {
-                HStack(spacing: 8) {
-                    if isLoading {
-                        ProgressView().tint(.white)
-                    }
-                    Text(isLoading ? "제출 중..." : "제출")
-                        .font(.headline.weight(.black))
-                }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .frame(height: 50)
-                .background(Color(red: 0.145, green: 0.388, blue: 0.922), in: RoundedRectangle(cornerRadius: 14))
-                .contentShape(Rectangle())
+                Text("요청 내용 확인")
+                    .font(.headline.weight(.black))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .background(Color(red: 0.145, green: 0.388, blue: 0.922), in: RoundedRectangle(cornerRadius: 14))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
@@ -358,15 +418,6 @@ struct NumberingView: View {
         return contexts[selectedContext]
     }
 
-    private var confirmMessage: String {
-        var lines = ["기사 ID  \(driverID)", "요청 캠프  \(mobileCamp)"]
-        if mode == .numbering {
-            lines.append("운송장  \(extractWaybill(waybill))")
-            lines.append("수량  \(quantity)")
-        }
-        return lines.joined(separator: "\n")
-    }
-
     private var historyMonths: [String] {
         let values = Array(Set(history.compactMap { $0.settlementMonth?.isEmpty == false ? $0.settlementMonth : nil }))
             .sorted(by: >)
@@ -379,14 +430,14 @@ struct NumberingView: View {
         }
     }
 
-    private func openRequest(returnLabel: Bool) async {
-        guard loadedContextDate == koreaToday() else {
+    private func openRequest(returnLabel: Bool, index: Int = 0) async {
+        guard !isLoading, submission.isEditing else { return }
+        if loadedContextDate != koreaToday() {
             mode = .menu
             contexts = []
             forms = [:]
             await loadContexts()
-            activeAlert = .error("오늘 배차를 새로 불러왔습니다. 다시 선택해주세요.")
-            return
+            guard loadedContextDate == koreaToday() else { return }
         }
         guard !contexts.isEmpty else {
             activeAlert = .error("오늘 등록된 입차 스케줄이 없습니다.")
@@ -396,30 +447,32 @@ struct NumberingView: View {
         isLoading = true
         defer { isLoading = false }
 
-        do {
-            var loaded: [String: GoogleFormDefinition] = [:]
-            for ctx in contexts {
-                let rawURL = ctx.numberingURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !rawURL.isEmpty else {
-                    throw NumberingError.message("\(ctx.camp) 캠프의 채번 URL이 없습니다.")
-                }
-                if loaded[rawURL] == nil {
-                    loaded[rawURL] = try await loadGoogleForm(rawURL)
-                }
+        var loaded: [String: GoogleFormDefinition] = [:]
+        var failures: [String: String] = [:]
+        for ctx in contexts {
+            let key = ctx.formKey
+            guard loaded[key] == nil, failures[key] == nil else { continue }
+            do {
+                guard !key.isEmpty else { throw NumberingError.message("캠프의 채번 URL이 없습니다.") }
+                loaded[key] = try await loadGoogleForm(key)
+            } catch {
+                Self.log.error("Could not load a numbering form")
+                failures[key] = error.localizedDescription
             }
-            forms = loaded
-            waybill = ""
-            waybillUserEdited = false
-            clipboardHint = "복사한 텍스트 전체가 표시됩니다. 제출할 때 운송장번호만 확인합니다."
-            mode = returnLabel ? .returnLabel : .numbering
-            selectedContext = 0
-            syncSelectedContext(returnLabel: returnLabel)
-        } catch {
-            activeAlert = .error(error.localizedDescription)
         }
+        forms = loaded
+        formErrors = failures
+        waybill = ""
+        quantity = ""
+        waybillUserEdited = false
+        clipboardHint = "복사한 텍스트 전체가 표시됩니다. 제출할 때 운송장번호만 확인합니다."
+        mode = returnLabel ? .returnLabel : .numbering
+        selectedContext = contexts.indices.contains(index) ? index : 0
+        syncSelectedContext(returnLabel: returnLabel)
     }
 
     private func loadContexts() async {
+        guard !isLoading else { return }
         let today = koreaToday()
         isLoading = true
         defer { isLoading = false }
@@ -438,6 +491,7 @@ struct NumberingView: View {
     }
 
     private func loadHistory() async {
+        guard mode == .menu, !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
 
@@ -458,7 +512,9 @@ struct NumberingView: View {
     }
 
     private func syncSelectedContext(returnLabel: Bool) {
-        guard let ctx = currentContext, let form = forms[ctx.numberingURL] else { return }
+        driverID = ""
+        mobileCamp = ""
+        guard let ctx = currentContext, let form = forms[ctx.formKey] else { return }
         driverID = ((returnLabel && form.returnIsName) || (!returnLabel && form.driverIsName)) ? ctx.driverName : ctx.coupangID
         let options = returnLabel ? form.returnMobileOptions : form.mobileOptions
         let hasMobile = returnLabel ? form.returnMobileEntry != nil : form.mobileEntry != nil
@@ -475,7 +531,7 @@ struct NumberingView: View {
     }
 
     private func currentMobileOptions(returnLabel: Bool) -> [String] {
-        guard let ctx = currentContext, let form = forms[ctx.numberingURL] else { return [] }
+        guard let ctx = currentContext, let form = forms[ctx.formKey] else { return [] }
         let options = returnLabel ? form.returnMobileOptions : form.mobileOptions
         let hasMobile = returnLabel ? form.returnMobileEntry != nil : form.mobileEntry != nil
         if !hasMobile { return [mobileCamp.isEmpty ? "본캠프" : mobileCamp] }
@@ -490,298 +546,139 @@ struct NumberingView: View {
         return value
     }
 
-    private func validate(returnLabel: Bool) -> Bool {
-        guard !driverID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            activeAlert = .error("기사 아이디를 입력하세요.")
-            return false
+    private func prepareSubmission(returnLabel: Bool) {
+        guard !isLoading, submission.isEditing else { return }
+        guard let ctx = currentContext, let form = forms[ctx.formKey] else {
+            activeAlert = .error("채번 양식이 없습니다. 목록에서 다시 불러오세요.")
+            return
+        }
+        let driver = driverID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let useName = returnLabel ? form.returnIsName : form.driverIsName
+        let driverLabel = useName ? "기사 이름" : "기사 ID"
+        let bill = returnLabel ? "" : NumberingClipboardPolicy.manual(waybill)
+        let amount = quantity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !driver.isEmpty else {
+            activeAlert = .error("\(driverLabel) 항목을 입력하세요.")
+            return
         }
         guard !mobileCamp.isEmpty else {
             activeAlert = .error("요청 모바일 캠프를 선택하세요.")
-            return false
+            return
         }
-        if !returnLabel {
-            guard !extractWaybill(waybill).isEmpty else {
-                activeAlert = .error("운송장번호를 확인하세요.")
-                return false
-            }
-            guard let count = Int(quantity), count > 0 else {
-                activeAlert = .error("채번 수량을 입력하세요.")
-                return false
-            }
+        guard returnLabel || !bill.isEmpty else {
+            activeAlert = .error("운송장번호 한 개를 입력하세요. 주문번호와 함께 붙여넣을 때는 운송장번호 표시가 필요합니다.")
+            return
         }
-        return true
-    }
-
-    private func submitCurrentRequest() async {
-        guard let ctx = currentContext, let form = forms[ctx.numberingURL] else { return }
-        let returnLabel = mode == .returnLabel
-        isLoading = true
-        defer { isLoading = false }
-
         do {
-            var values: [String: String] = [:]
-            if let entry = form.branchEntry {
-                values[entry] = returnLabel ? form.branchReturnValue : form.branchNumberingValue
-            }
-            if returnLabel {
-                if let entry = form.returnIDEntry { values[entry] = driverID }
-                if let entry = form.returnMobileEntry { values[entry] = mobileCamp }
-            } else {
-                if let entry = form.waybillEntry { values[entry] = extractWaybill(waybill) }
-                if let entry = form.driverIDEntry { values[entry] = driverID }
-                if let entry = form.quantityEntry { values[entry] = quantity }
-                if let entry = form.mobileEntry { values[entry] = mobileCamp }
-            }
-            // Google Forms may return HTTP 200 for partial responses. Validate
-            // every required field *before* sending, never log partial success.
-            if returnLabel {
-                guard form.returnIDEntry != nil else {
-                    throw NumberingError.message("Google Form의 반품 요청용 기사 정보 질문이 없습니다.")
-                }
-            } else {
-                guard let bill = form.waybillEntry, !bill.isEmpty,
-                      let count = form.quantityEntry, !count.isEmpty,
-                      let driver = form.driverIDEntry, !driver.isEmpty,
-                      !(values[bill] ?? "").isEmpty,
-                      !(values[count] ?? "").isEmpty,
-                      !(values[driver] ?? "").isEmpty else {
-                    throw NumberingError.message("Google Form의 운송장번호·채번 수량·기사 ID 매핑이 불완전해 제출을 중단했습니다.")
-                }
-            }
-
-            try await postGoogleForm(responseURL: form.responseURL, values: values, returnLabel: returnLabel, hasBranch: form.hasReturnBranch)
-
+            let request = try form.request(returnLabel: returnLabel, driver: driver, mobile: mobileCamp,
+                                           waybill: bill, quantity: amount)
             let payload = NumberingInsertRow(
                 maroowellInfoID: ctx.infoID,
                 driverName: ctx.driverName,
-                coupangID: ((returnLabel && form.returnIsName) || (!returnLabel && form.driverIsName)) ? ctx.coupangID : driverID,
+                coupangID: useName ? ctx.coupangID : driver,
                 requestType: returnLabel ? "return_label" : "numbering",
-                waybillNo: returnLabel ? nil : extractWaybill(waybill),
-                quantity: returnLabel ? nil : Int(quantity),
+                waybillNo: returnLabel ? nil : bill,
+                quantity: returnLabel ? nil : Int(amount),
                 camp: ctx.camp,
                 mobileCamp: mobileCamp
             )
+            var lines = ["\(ctx.camp) · \(ctx.route) · \(waveName(ctx.wave))", "\(driverLabel)  \(driver)", "요청 캠프  \(mobileCamp)"]
+            if let count = payload.quantity { lines += ["운송장  \(bill)", "채번 수량  \(count)장"] }
+            submission = .confirm(PreparedSubmission(request: request, payload: payload, summary: lines.joined(separator: "\n")))
+        } catch {
+            Self.log.error("Numbering request validation failed before POST")
+            activeAlert = .error(error.localizedDescription)
+        }
+    }
+
+    private func beginSubmission() {
+        guard case .confirm(let prepared) = submission else { return }
+        guard loadedContextDate == koreaToday() else {
+            submission = .editing
+            mode = .menu
+            activeAlert = .error("날짜가 바뀌었습니다. 오늘 배차로 다시 요청하세요.")
+            return
+        }
+        // Lock synchronously, before starting the task. A second tap cannot issue another POST.
+        submission = .sending
+        Task { await submit(prepared) }
+    }
+
+    private func submit(_ prepared: PreparedSubmission) async {
+        Self.log.info("Sending numbering form")
+        let receipt: NumberingReceipt
+        do {
+            receipt = try await NumberingReceipt.send(prepared.request)
+        } catch {
+            Self.log.error("Form transport error, receipt unknown")
+            submission = .result(.unknown)
+            return
+        }
+        switch receipt {
+        case .rejected:
+            Self.log.error("Form rejected or incomplete")
+            submission = .result(.rejected)
+            return
+        case .unknown:
+            Self.log.error("Unrecognized form response")
+            submission = .result(.unknown)
+            return
+        case .accepted:
+            Self.log.info("Form accepted, saving history")
+        }
+
+        // The camp has already accepted this request. Never repeat the POST
+        // when the independent Supabase operation fails or runs slowly.
+        let token = UUID()
+        submission = .saving(token)
+        let timeout = Task {
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard !Task.isCancelled, case .saving(let current) = submission, current == token else { return }
+            Self.log.error("History confirmation timed out after form acceptance")
+            submission = .result(.historyUnconfirmed)
+        }
+        defer { timeout.cancel() }
+        do {
             let insertResponse = try await client
                 .from("numbering_requests")
-                .insert(payload)
+                .insert(prepared.payload)
                 .select("id")
                 .single()
                 .execute()
             guard !insertResponse.data.isEmpty else {
                 throw NumberingError.message("요청 이력 저장 결과를 확인하지 못했습니다.")
             }
-            activeAlert = .success
+            guard case .saving(let current) = submission, current == token else { return }
+            Self.log.info("History saved")
+            submission = .result(.saved)
         } catch {
-            activeAlert = .error("제출 실패: \(error.localizedDescription)")
+            guard case .saving(let current) = submission, current == token else { return }
+            Self.log.error("History save error after form acceptance")
+            submission = .result(.historyUnconfirmed)
         }
     }
 
     private func loadGoogleForm(_ rawURL: String) async throws -> GoogleFormDefinition {
         let normalized = normalizeFormURL(rawURL)
-        guard let url = URL(string: normalized) else {
+        guard let url = URL(string: normalized), url.scheme == "https" else {
             throw NumberingError.message("채번 URL이 올바르지 않습니다.")
         }
 
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.setValue("Mozilla/5.0 MaroowellIOS", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 20
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await NumberingTransport.data(for: request)
         guard let http = response as? HTTPURLResponse, 200..<400 ~= http.statusCode,
               let html = String(data: data, encoding: .utf8)
         else {
             throw NumberingError.message("채번 양식 조회 실패")
         }
 
-        return try parseGoogleForm(viewURL: response.url?.absoluteString ?? normalized, html: html)
-    }
-
-    private func parseGoogleForm(viewURL: String, html: String) throws -> GoogleFormDefinition {
-        let pattern = #"FB_PUBLIC_LOAD_DATA_\s*=\s*(.*?);\s*</script>"#
-        let regex = try NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators])
-        let range = NSRange(html.startIndex..<html.endIndex, in: html)
-        guard let match = regex.firstMatch(in: html, range: range),
-              let jsonRange = Range(match.range(at: 1), in: html)
-        else {
-            throw NumberingError.message("Google Form 구조를 읽지 못했습니다.")
-        }
-
-        let jsonText = String(html[jsonRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = jsonText.data(using: .utf8) else {
-            throw NumberingError.message("Google Form 데이터를 읽지 못했습니다.")
-        }
-        let root = try JSONSerialization.jsonObject(with: data)
-        var questions: [FormQuestion] = []
-        collectQuestions(root, into: &questions)
-
-        func key(_ value: String) -> String {
-            value.uppercased().replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
-        }
-
-        // Map questions by their actual role and ordering, not by camp-specific IDs.
-        let waybill = questions.first {
-            let k = key($0.title)
-            return k.contains("송장") && !k.contains("[반품출력]") &&
-                !k.contains("반송장출력") && !k.contains("송장출력요청하시는")
-        }
-        let quantityQuestion = questions.first {
-            let k = key($0.title)
-            return k.contains("채번") &&
-                (k.contains("수량") || k.contains("갯수") || k.contains("개수"))
-        }
-        let billPosition = waybill.flatMap { b in questions.firstIndex { $0.entryID == b.entryID } }
-        let qtyPosition = quantityQuestion.flatMap { q in questions.firstIndex { $0.entryID == q.entryID } }
-        func isIdentity(_ q: FormQuestion) -> Bool {
-            let k = key(q.title)
-            return k.contains("아이디") || k.contains("기사ID") ||
-                k.contains("기사님계정") || k.contains("[채번]기사님이름") ||
-                k.contains("[반품출력]기사님이름") || k.contains("성함입력")
-        }
-        func identityScore(_ position: Int, _ q: FormQuestion) -> Int {
-            let k = key(q.title)
-            return (k.contains("[채번]") ? 1200 : 0) -
-                (k.contains("[반품출력]") ? 1500 : 0) +
-                ((billPosition != nil && qtyPosition != nil && position > billPosition! && position < qtyPosition!) ? 800 : 0) +
-                ((billPosition != nil && position > billPosition!) ? 500 : 250) -
-                (billPosition.map { abs(position - $0) * 30 } ?? 0) +
-                (k.contains("기사님아이디") ? 100 : 0)
-        }
-        let identities = questions.enumerated().filter { isIdentity($0.element) }
-        let driverQuestion = identities.max { identityScore($0.offset, $0.element) < identityScore($1.offset, $1.element) }?.element
-        let driverIsName = driverQuestion.map { key($0.title).contains("기사님이름") } ?? false
-        let returnID = identities.first { key($0.element.title).contains("[반품출력]") }?.element ??
-            identities.last { $0.element.entryID != driverQuestion?.entryID }?.element
-        let mobiles = questions.enumerated().filter {
-            let k = key($0.element.title)
-            return k.contains("캠프") || k.contains("SITE")
-        }
-        func mobileScore(_ position: Int, _ q: FormQuestion) -> Int {
-            let k = key(q.title)
-            return ((k.contains("반품") || k.contains("[반품출력]")) ? -1000 : 0) +
-                ((qtyPosition != nil && position > qtyPosition!) ? 700 : 0) +
-                ((billPosition != nil && position > billPosition!) ? 200 : 0) +
-                (k.contains("요청") ? 70 : 0) -
-                (qtyPosition.map { abs(position - $0) * 10 } ?? 0)
-        }
-        let numberingMobile = mobiles.filter {
-            let k = key($0.element.title)
-            return !k.contains("반품") && !k.contains("[반품출력]")
-        }.max { mobileScore($0.offset, $0.element) < mobileScore($1.offset, $1.element) }?.element
-        let returnMobile = mobiles.first {
-            let k = key($0.element.title)
-            return k.contains("반품") || k.contains("[반품출력]")
-        }?.element ?? mobiles.last { $0.element.entryID != numberingMobile?.entryID }?.element
-        func isNumberingChoice(_ text: String) -> Bool { key(text).contains("채번") }
-        func isReturnChoice(_ text: String) -> Bool { key(text).contains("반품") }
-        // Some required selectors have only a numbering choice.
-        let branch = questions.first {
-            $0.options.contains(where: isNumberingChoice) &&
-                ($0.options.contains(where: isReturnChoice) || key($0.title).contains("요청"))
-        }
-        let branchNumberingValue = branch?.options.first(where: isNumberingChoice) ?? "채번 요청"
-        let branchReturnValue = branch?.options.first(where: isReturnChoice) ?? "반품 송장 출력"
-
-        return GoogleFormDefinition(
-            responseURL: formResponseURL(viewURL),
-            branchEntry: branch?.entryID,
-            hasReturnBranch: branch?.options.contains(where: isReturnChoice) ?? false,
-            branchNumberingValue: branchNumberingValue,
-            branchReturnValue: branchReturnValue,
-            waybillEntry: waybill?.entryID,
-            driverIDEntry: driverQuestion?.entryID,
-            driverIsName: driverIsName,
-            quantityEntry: quantityQuestion?.entryID,
-            mobileEntry: numberingMobile?.entryID,
-            mobileOptions: numberingMobile?.options ?? returnMobile?.options ?? [],
-            returnIDEntry: returnID?.entryID,
-            returnIsName: returnID.map { key($0.title).contains("기사님이름") || key($0.title).contains("성함") } ?? false,
-            returnMobileEntry: returnMobile?.entryID,
-            returnMobileOptions: returnMobile?.options ?? []
-        )
-    }
-
-    private func collectQuestions(_ value: Any, into output: inout [FormQuestion]) {
-        if let array = value as? [Any] {
-            if array.count > 4,
-               let title = array[1] as? String,
-               let answers = array[4] as? [Any],
-               let answer = answers.first as? [Any],
-               let rawID = answer.first {
-                let entryID: String?
-                if let number = rawID as? NSNumber {
-                    entryID = number.stringValue
-                } else {
-                    entryID = rawID as? String
-                }
-
-                if let entryID, !title.isEmpty, entryID.allSatisfy(\.isNumber) {
-                    var options: [String] = []
-                    if answer.count > 1, let optionRows = answer[1] as? [Any] {
-                        for row in optionRows {
-                            if let row = row as? [Any], let option = row.first as? String, !option.isEmpty {
-                                options.append(option)
-                            }
-                        }
-                    }
-                    output.append(FormQuestion(title: title, entryID: entryID, options: options))
-                }
-            }
-            array.forEach { collectQuestions($0, into: &output) }
-        } else if let dictionary = value as? [String: Any] {
-            dictionary.values.forEach { collectQuestions($0, into: &output) }
-        }
-    }
-
-    private func postGoogleForm(
-        responseURL: String,
-        values: [String: String],
-        returnLabel: Bool,
-        hasBranch: Bool
-    ) async throws {
-        guard let url = URL(string: responseURL) else {
-            throw NumberingError.message("Google Form 제출 주소가 올바르지 않습니다.")
-        }
-
-        let histories = !hasBranch ? ["0"] : (returnLabel ? ["0,2", "0,1", "0"] : ["0,1", "0,2", "0"])
-        var lastStatus = -1
-        var lastBody = ""
-
-        for pageHistory in histories {
-            var fields = ["fvv": "1", "pageHistory": pageHistory]
-            values.forEach { fields["entry.\($0.key)"] = $0.value }
-
-            let payload = fields
-                .map { "\(urlEncode($0.key))=\(urlEncode($0.value))" }
-                .joined(separator: "&")
-
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.timeoutInterval = 20
-            request.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-            request.setValue("Mozilla/5.0 MaroowellIOS", forHTTPHeaderField: "User-Agent")
-            request.httpBody = payload.data(using: .utf8)
-
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-            if 200..<400 ~= status {
-                return
-            }
-
-            lastStatus = status
-            lastBody = String(data: data, encoding: .utf8) ?? ""
-            if status != 400 {
-                throw NumberingError.message("Google Form 제출 실패 (\(status))")
-            }
-        }
-
-        let detail = lastBody
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .prefix(160)
-        throw NumberingError.message(
-            detail.isEmpty
-                ? "Google Form 제출 실패 (\(lastStatus))"
-                : "Google Form 제출 실패 (\(lastStatus)): \(detail)"
-        )
+        let viewURL = response.url?.absoluteString ?? normalized
+        return try await Task.detached(priority: .userInitiated) {
+            try GoogleFormDefinition.parse(viewURL: viewURL, html: html)
+        }.value
     }
 
     private func normalizeFormURL(_ value: String) -> String {
@@ -792,16 +689,6 @@ struct NumberingView: View {
         }
         if result.contains("docs.google.com/forms/"), let question = result.firstIndex(of: "?") {
             result = String(result[..<question])
-        }
-        return result
-    }
-
-    private func formResponseURL(_ value: String) -> String {
-        var result = value
-        if let question = result.firstIndex(of: "?") { result = String(result[..<question]) }
-        if let hash = result.firstIndex(of: "#") { result = String(result[..<hash]) }
-        if result.hasSuffix("/viewform") {
-            return String(result.dropLast("/viewform".count)) + "/formResponse"
         }
         return result
     }
@@ -854,17 +741,8 @@ struct NumberingView: View {
             .replacingOccurrences(of: "가", with: "")
     }
 
-    private func commonPrefix(_ lhs: String, _ rhs: String) -> Int {
-        var count = 0
-        for (a, b) in zip(lhs, rhs) {
-            guard a == b else { break }
-            count += 1
-        }
-        return count
-    }
-
     private func fillWaybillFromClipboard() {
-        guard mode == .numbering, scenePhase == .active,
+        guard submission.isEditing, mode == .numbering, scenePhase == .active,
               clipboardAutofillEnabled, !waybillUserEdited,
               UIPasteboard.general.hasStrings else { return }
         guard let raw = UIPasteboard.general.string,
@@ -873,20 +751,6 @@ struct NumberingView: View {
               raw != waybill else { return }
         waybill = raw
         clipboardHint = "복사된 운송장·주문번호 원문을 그대로 붙여넣었습니다."
-    }
-
-    private func extractWaybill(_ value: String) -> String {
-        if let range = value.range(of: #"운송장번호\s*[:：]?\s*(\d{8,})"#, options: .regularExpression) {
-            let matched = String(value[range])
-            if let numberRange = matched.range(of: #"\d{8,}"#, options: .regularExpression) {
-                return String(matched[numberRange])
-            }
-        }
-        if let range = value.range(of: #"\d{8,}"#, options: .regularExpression) {
-            return String(value[range])
-        }
-
-        return ""
     }
 
     private func koreaToday() -> String {
@@ -920,25 +784,62 @@ struct NumberingView: View {
     private func waveName(_ value: String) -> String {
         value.uppercased() == "WAVE1" ? "야간" : "주간"
     }
-
-    private func urlEncode(_ value: String) -> String {
-        value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? value
-    }
 }
 
 private enum NumberingAlertState: Identifiable {
     case error(String)
-    case confirm
-    case success
 
     var id: String {
         switch self {
         case .error(let message):
             return "error:\(message)"
-        case .confirm:
-            return "confirm"
-        case .success:
-            return "success"
+        }
+    }
+}
+
+private struct PreparedSubmission {
+    let request: URLRequest
+    let payload: NumberingInsertRow
+    let summary: String
+}
+
+private enum Submission {
+    case editing
+    case confirm(PreparedSubmission)
+    case sending
+    case saving(UUID)
+    case result(SubmissionOutcome)
+
+    var isEditing: Bool {
+        if case .editing = self { return true }
+        return false
+    }
+
+    var isBusy: Bool {
+        switch self {
+        case .sending, .saving: return true
+        default: return false
+        }
+    }
+}
+
+private enum SubmissionOutcome {
+    case saved, historyUnconfirmed, rejected, unknown
+
+    var title: String {
+        switch self {
+        case .saved, .historyUnconfirmed: return "캠프 접수 완료"
+        case .rejected: return "양식 제출 미완료"
+        case .unknown: return "접수 여부 확인 필요"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .saved: return "요청을 접수하고 앱 이력에 저장했습니다."
+        case .historyUnconfirmed: return "캠프에서 요청을 접수했습니다. 앱 이력 저장은 확인하지 못했습니다. 다시 제출하지 마세요."
+        case .rejected: return "캠프 양식에 추가 입력이 필요하거나 제출이 거부되었습니다. 입력 내용과 양식을 확인하세요."
+        case .unknown: return "접수 결과를 받지 못했습니다. 중복 요청을 피하려면 다시 제출하기 전에 캠프에 접수 여부를 확인하세요."
         }
     }
 }
@@ -960,6 +861,7 @@ private struct NumberingContext: Decodable, Identifiable {
     let deliveryLocation: String
     let numberingURL: String
 
+    var formKey: String { numberingURL.trimmingCharacters(in: .whitespacesAndNewlines) }
     var id: String { "\(camp)|\(wave)|\(routeLabel)|\(coupangID)" }
 
     var route: String {
@@ -1030,39 +932,3 @@ private struct NumberingInsertRow: Encodable {
         case mobileCamp = "mobile_camp"
     }
 }
-
-private struct FormQuestion {
-    let title: String
-    let entryID: String
-    let options: [String]
-}
-
-private struct GoogleFormDefinition {
-    let responseURL: String
-    let branchEntry: String?
-    let hasReturnBranch: Bool
-    let branchNumberingValue: String
-    let branchReturnValue: String
-    let waybillEntry: String?
-    let driverIDEntry: String?
-    let driverIsName: Bool
-    let quantityEntry: String?
-    let mobileEntry: String?
-    let mobileOptions: [String]
-
-    let returnIDEntry: String?
-    let returnIsName: Bool
-    let returnMobileEntry: String?
-    let returnMobileOptions: [String]
-}
-
-private enum NumberingError: LocalizedError {
-    case message(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .message(let value): value
-        }
-    }
-}
-

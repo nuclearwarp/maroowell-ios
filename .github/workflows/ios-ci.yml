@@ -19,6 +19,14 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
+      - name: Test numbering and return label forms offline
+        run: |
+          set -euo pipefail
+          swiftc Maroowell/Numbering/NumberingClipboardPolicy.swift \
+            Maroowell/Numbering/NumberingSubmission.swift \
+            Tests/Numbering/main.swift -o "$RUNNER_TEMP/test-numbering"
+          "$RUNNER_TEMP/test-numbering"
+
       - name: Install build tools
         run: brew install xcodegen apktool
 
