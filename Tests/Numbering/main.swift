@@ -40,11 +40,11 @@ private func page(_ id: Int, _ title: String) -> Item {
     [id, title, NSNull(), 8, NSNull()]
 }
 
-private func parse(_ items: [Item]) throws -> GoogleFormDefinition {
+private func parse(_ items: [Item], title: String = "") throws -> GoogleFormDefinition {
     let section: [Any] = [NSNull(), items]
     let root: [Any] = [NSNull(), section]
     let data = try JSONSerialization.data(withJSONObject: root)
-    let html = "<script>var FB_PUBLIC_LOAD_DATA_ = \(String(decoding: data, as: UTF8.self));</script>"
+    let html = "<title>\(title)</title><script>var FB_PUBLIC_LOAD_DATA_ = \(String(decoding: data, as: UTF8.self));</script>"
     return try GoogleFormDefinition.parse(viewURL: viewURL, html: html)
 }
 
@@ -177,3 +177,74 @@ for count in [7, 9, 10, 18, 19] {
 require(NumberingClipboardPolicy.manual("주문번호: 998877665544").isEmpty,
         "Order-only text accepted as a manual waybill")
 print("Numbering and return label offline regression checks passed.")
+
+// Anonymized form structures only. No network traffic, including review-only
+// case 15. The one unreachable form (27) has no fixture.
+private func verifyCampFixtures() throws {
+    let defaultURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("CampFormFixtures.json")
+    let url = CommandLine.arguments.dropFirst().first.map { URL(fileURLWithPath: $0) } ?? defaultURL
+    let data = try Data(contentsOf: url)
+    guard let samples = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+        fatalError("Invalid camp fixture list")
+    }
+    let expectedIDs = Set(0...46).subtracting([27])
+    let unsupported = Set([3, 10, 19, 41, 43, 45])
+    let ids = samples.compactMap { $0["i"] as? Int }
+    require(samples.count == expectedIDs.count && Set(ids) == expectedIDs, "Incomplete camp fixtures")
+    for sample in samples {
+        guard let index = sample["i"] as? Int, let items = sample["items"] as? [Item] else {
+            fatalError("Invalid camp fixture")
+        }
+        let form = try parse(items, title: index == 15 ? "일산7캠프 반품 요청" : "")
+        if index == 15 {
+            require(!form.matchesCamp("서울1") && form.matchesCamp("일산7"), "Wrong named camp accepted")
+        }
+        if index == 17 { require(form.quantityLabel == "총 박스 수량", "Box count mislabeled") }
+        if index == 29 { require(form.driverIsName && form.returnIsName, "Missing name field") }
+        for isReturn in [false, true] {
+            let path = isReturn ? "return" : "numbering"
+            let label = "Camp fixture \(index) \(path)"
+            if isReturn && unsupported.contains(index) {
+                require(sample[path] is NSNull, "\(label) should specify a rejected path")
+                // Pass the exact offered value so an on-site notice cannot be
+                // accepted merely because it is in the form's option list.
+                let mobile = index == 43 ? "(현장에서 요청 부탁드립니다)" : "MB1"
+                expectFailure("\(label) unexpectedly accepted") {
+                    _ = try build(form, isReturn, mobile: mobile)
+                }
+                continue
+            }
+            guard let spec = sample[path] as? [String: Any],
+                  let history = spec["history"] as? String,
+                  let mobile = spec["mobile"] as? String,
+                  let choice = spec["choice"] as? String,
+                  let roles = spec["fields"] as? [String: String] else {
+                fatalError("\(label) has no expected result")
+            }
+            let values = ["branch": choice, "mobile": mobile, "driver": driver,
+                          "waybill": bill, "quantity": "2"]
+            var expected = ["fvv": "1", "pageHistory": history]
+            for (role, entry) in roles {
+                guard let value = values[role], !value.isEmpty, expected["entry.\(entry)"] == nil else {
+                    fatalError("\(label) invalid expected role \(role)")
+                }
+                expected["entry.\(entry)"] = value
+            }
+            let actual: [String: String]
+            do {
+                actual = fields(try build(form, isReturn, mobile: mobile))
+            } catch {
+                fatalError("\(label) could not construct request: \(error)")
+            }
+            require(actual == expected, "\(label) expected \(expected), received \(actual)")
+        }
+    }
+}
+
+try verifyCampFixtures()
+print("46 camp forms verified offline across 92 paths, including 6 expected rejections.")
+
+expectFailure("Unmapped required field was ignored") {
+    _ = try build(parse(numberingFields + [question(501, "추가 필수 질문")]), false)
+}

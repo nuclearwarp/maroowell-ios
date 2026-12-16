@@ -254,8 +254,16 @@ struct NumberingView: View {
             }
 
             if let ctx = currentContext, let form = forms[ctx.formKey] {
-                requestFields(returnLabel: returnLabel, useName: returnLabel ? form.returnIsName : form.driverIsName)
-                directFormLink.font(.footnote)
+                if !form.matchesCamp(ctx.camp) {
+                    Text("입차 캠프와 연결된 양식의 캠프가 다릅니다. 관리자에게 채번 링크 수정을 요청하세요.")
+                        .foregroundStyle(.red)
+                } else if returnLabel, let reason = form.returnUnavailableReason {
+                    Text(reason).foregroundStyle(MaroowellTheme.ink)
+                } else {
+                    requestFields(returnLabel: returnLabel, useName: returnLabel ? form.returnIsName : form.driverIsName,
+                                  quantityLabel: form.quantityLabel)
+                    directFormLink.font(.footnote)
+                }
             } else {
                 Text(currentContext.flatMap { formErrors[$0.formKey] } ?? "캠프 양식 정보를 불러올 수 없습니다.")
                     .foregroundStyle(.red)
@@ -270,7 +278,7 @@ struct NumberingView: View {
     }
 
     @ViewBuilder
-    private func requestFields(returnLabel: Bool, useName: Bool) -> some View {
+    private func requestFields(returnLabel: Bool, useName: Bool, quantityLabel: String) -> some View {
         Group {
             fieldCard(useName ? "기사님 이름" : "기사님 아이디") {
                 TextField(useName ? "기사 이름" : "기사 ID", text: $driverID)
@@ -297,7 +305,7 @@ struct NumberingView: View {
                     .foregroundStyle(MaroowellTheme.muted)
                     .padding(.horizontal, 3)
 
-                fieldCard("채번 수량") {
+                fieldCard(quantityLabel) {
                     TextField("수량", text: $quantity)
                         .keyboardType(.numberPad)
                 }
@@ -552,6 +560,10 @@ struct NumberingView: View {
             activeAlert = .error("채번 양식이 없습니다. 목록에서 다시 불러오세요.")
             return
         }
+        guard form.matchesCamp(ctx.camp) else {
+            activeAlert = .error("입차 캠프와 양식이 일치하지 않습니다.")
+            return
+        }
         let driver = driverID.trimmingCharacters(in: .whitespacesAndNewlines)
         let useName = returnLabel ? form.returnIsName : form.driverIsName
         let driverLabel = useName ? "기사 이름" : "기사 ID"
@@ -583,7 +595,7 @@ struct NumberingView: View {
                 mobileCamp: mobileCamp
             )
             var lines = ["\(ctx.camp) · \(ctx.route) · \(waveName(ctx.wave))", "\(driverLabel)  \(driver)", "요청 캠프  \(mobileCamp)"]
-            if let count = payload.quantity { lines += ["운송장  \(bill)", "채번 수량  \(count)장"] }
+            if let count = payload.quantity { lines += ["운송장  \(bill)", "\(form.quantityLabel)  \(count)"] }
             submission = .confirm(PreparedSubmission(request: request, payload: payload, summary: lines.joined(separator: "\n")))
         } catch {
             Self.log.error("Numbering request validation failed before POST")
@@ -669,7 +681,10 @@ struct NumberingView: View {
         request.timeoutInterval = 20
 
         let (data, response) = try await NumberingTransport.data(for: request)
-        guard let http = response as? HTTPURLResponse, 200..<400 ~= http.statusCode,
+        if (response as? HTTPURLResponse)?.statusCode == 404 {
+            throw NumberingError.message("등록된 채번 링크를 찾을 수 없습니다. 캠프에 새 링크를 요청하세요.")
+        }
+        guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode,
               let html = String(data: data, encoding: .utf8)
         else {
             throw NumberingError.message("채번 양식 조회 실패")

@@ -11,7 +11,11 @@ private struct FormQuestion {
 
 struct GoogleFormDefinition {
     let responseURL: String
+    let formTitle: String
     let branchEntry: String?
+    let returnBranchEntry: String?
+    let requiredEntries: [Int: Set<String>]
+    let quantityLabel: String
     let hasReturnBranch: Bool
     let numberingHistory: String
     let returnHistory: String
@@ -58,6 +62,10 @@ extension GoogleFormDefinition {
         let root = try JSONSerialization.jsonObject(with: data)
         var questions: [FormQuestion] = []
         var sectionPages: [Int: Int] = [:]
+        var required: [Int: Set<String>] = [:]
+        var gridNumber: (id: String, choice: String)?
+        var gridReturn: (id: String, choice: String)?
+        var lastPage = 0
         // Google Forms page breaks (type 8) determine pageHistory. The return
         // section can precede the numbering section, even with identical titles.
         if let rootArray = root as? [Any], rootArray.count > 1,
@@ -66,8 +74,24 @@ extension GoogleFormDefinition {
             for case let item as [Any] in items where item.count > 3 {
                 if (item[3] as? Int) == 8 {
                     page += 1
+                    lastPage = page
                     if let section = item[0] as? Int { sectionPages[section] = page }
                     continue
+                }
+                if item.count > 4, let answers = item[4] as? [[Any]] {
+                    for answer in answers where answer.count > 2 {
+                        guard let id = (answer[0] as? NSNumber)?.stringValue else { continue }
+                        if (answer[2] as? Int) == 1 { required[page, default: []].insert(id) }
+                        // A single-column grid encodes the operation as the row's
+                        // entry ID and posts the column name as its value.
+                        if (item[3] as? Int) == 7, answer.count > 3,
+                           let rows = answer[3] as? [String], let label = rows.first,
+                           let columns = answer[1] as? [[Any]], columns.count == 1,
+                           let column = columns.first?.first as? String {
+                            if label.contains("채번") { gridNumber = (id, column) }
+                            else if label.contains("반품") { gridReturn = (id, column) }
+                        }
+                    }
                 }
                 collectQuestions(item, page: page, into: &questions)
             }
@@ -79,7 +103,7 @@ extension GoogleFormDefinition {
         }
 
         func isNumberingChoice(_ text: String) -> Bool { key(text).contains("채번") }
-        func isReturnChoice(_ text: String) -> Bool { key(text).contains("반품") }
+        func isReturnChoice(_ text: String) -> Bool { key(text).contains("반품") && !isNumberingChoice(text) }
         // Some required selectors have only a numbering choice.
         let selectors = questions.filter {
             $0.options.contains(where: isNumberingChoice) &&
@@ -88,14 +112,23 @@ extension GoogleFormDefinition {
         // Start at the selector shown on the first page. Another copy can
         // exist in a skipped section, with a different entry ID.
         let branch = selectors.first
-        let branchNumberingValue = branch?.options.first(where: isNumberingChoice) ?? "채번 요청"
-        let branchReturnValue = branch?.options.first(where: isReturnChoice) ?? "반품 송장 출력"
+        let numberChoice = branch?.options.first(where: isNumberingChoice)
+        let returnChoice = branch?.options.first(where: isReturnChoice)
+        let branchNumberingValue = numberChoice ?? gridNumber?.choice ?? "채번 요청"
+        let branchReturnValue = returnChoice ?? gridReturn?.choice ?? "반품 송장 출력"
 
         // Do not match the branch selector as an ID, waybill or camp.
         let selectorIDs = Set(selectors.map { $0.entryID })
         questions.removeAll { selectorIDs.contains($0.entryID) }
-        let numberTarget = (branch?.targets[branchNumberingValue]).flatMap { sectionPages[$0] }
-        let returnTarget = (branch?.targets[branchReturnValue]).flatMap { sectionPages[$0] }
+        func targetPage(_ value: String) throws -> Int? {
+            guard let section = branch?.targets[value], section > 0 else { return nil }
+            guard let page = sectionPages[section] else {
+                throw NumberingError.message("캠프 양식에서 연결된 페이지를 찾을 수 없습니다.")
+            }
+            return page
+        }
+        let numberTarget = try targetPage(branchNumberingValue)
+        let returnTarget = try targetPage(branchReturnValue)
         func onPath(_ question: FormQuestion, _ target: Int?) -> Bool {
             target == nil || question.page == target || question.page == 0
         }
@@ -103,12 +136,13 @@ extension GoogleFormDefinition {
         // Map questions by their actual role and ordering, not by camp-specific IDs.
         let waybill = numberingFields.first {
             let k = key($0.title)
-            return k.contains("송장") && !k.contains("반품") && !k.contains("아이디") &&
+            return k.contains("송장") && (!k.contains("반품") || k.contains("채번")) &&
+                !k.contains("[반품출력]") && !k.contains("아이디") &&
                 !k.contains("반송장출력") && !k.contains("송장출력요청하시는")
         }
         let quantityQuestion = numberingFields.first {
             let k = key($0.title)
-            return k.contains("채번") &&
+            return (k.contains("채번") || k.contains("총박스수량")) &&
                 (k.contains("수량") || k.contains("갯수") || k.contains("개수"))
         }
         let billPosition = waybill.flatMap { b in questions.firstIndex { $0.entryID == b.entryID } }
@@ -152,11 +186,15 @@ extension GoogleFormDefinition {
         }
         let taggedReturn = otherIDs.first { key($0.title).contains("[반품출력]") }
         let separateReturn = otherIDs.last { $0.page != numberPage && $0.page != 0 }
-        let returnID = taggedReturn ?? separateReturn ?? otherIDs.last
+        let branched = returnChoice != nil || gridReturn != nil
+        let singlePage = branched && lastPage == 0 && questions.allSatisfy { $0.page == 0 }
+        let canShareID = (singlePage || returnTarget != nil) && identities.count == 1 && driverQuestion?.page == 0
+        let sharedID = canShareID && !key(driverQuestion?.title ?? "").contains("[채번]") ? driverQuestion : nil
+        let returnID = taggedReturn ?? separateReturn ?? otherIDs.last ?? sharedID
         let returnPage = returnTarget ?? returnID?.page
         let mobiles = questions.enumerated().filter {
             let k = key($0.element.title)
-            return (k.contains("캠프") || k.contains("SITE")) && !isIdentity($0.element) && !$0.element.options.isEmpty
+            return (k.contains("캠프") || k.contains("SITE") || k.contains("모바일선택")) && !isIdentity($0.element) && !$0.element.options.isEmpty
         }
         func mobileScore(_ position: Int, _ q: FormQuestion) -> Int {
             let k = key(q.title)
@@ -181,9 +219,14 @@ extension GoogleFormDefinition {
         }?.element
         let separateMobile = returnMobiles.last { $0.element.entryID != numberingMobile?.entryID }?.element
         let sharedMobile = returnMobiles.first { $0.element.page == 0 && returnPage != 0 }?.element
-        let returnMobile = taggedMobile ?? separateMobile ?? sharedMobile
-        let branched = branch?.options.contains(where: isReturnChoice) ?? false
+        let sharedSingleMobile = singlePage && mobiles.count == 1 ? numberingMobile : nil
+        let returnMobile = taggedMobile ?? separateMobile ?? sharedMobile ?? sharedSingleMobile
         func history(_ page: Int?, fallback: Int) -> String {
+            // Forms without a selector traverse the full sequence, even if
+            // the second section only contains optional return fields.
+            if branch == nil && !branched && lastPage > 0 {
+                return (0...lastPage).map { String($0) }.joined(separator: ",")
+            }
             let target = page ?? (branched ? fallback : 0)
             if target == 0 { return "0" }
             if branched || numberTarget != nil {
@@ -195,8 +238,12 @@ extension GoogleFormDefinition {
         }
         return GoogleFormDefinition(
             responseURL: formResponseURL(viewURL),
-            branchEntry: branch?.entryID,
-            hasReturnBranch: branched,
+            formTitle: title(in: html),
+            branchEntry: branch?.entryID ?? gridNumber?.id,
+            returnBranchEntry: branch?.entryID ?? gridReturn?.id,
+            requiredEntries: required,
+            quantityLabel: key(quantityQuestion?.title ?? "").contains("총박스수량") ? "총 박스 수량" : "채번 수량",
+            hasReturnBranch: branched && branch?.targets[branchReturnValue] != -2,
             numberingHistory: history(numberPage, fallback: 1),
             returnHistory: history(returnPage, fallback: 2),
             branchNumberingValue: branchNumberingValue,
@@ -212,6 +259,30 @@ extension GoogleFormDefinition {
             returnMobileEntry: returnMobile?.entryID,
             returnMobileOptions: returnMobile?.options ?? []
         )
+    }
+
+    private static func title(in html: String) -> String {
+        guard let start = html.range(of: "<title>", options: .caseInsensitive),
+              let end = html.range(of: "</title>", options: .caseInsensitive, range: start.upperBound..<html.endIndex) else { return "" }
+        return String(html[start.upperBound..<end.lowerBound])
+    }
+
+    func matchesCamp(_ camp: String) -> Bool {
+        let title = formTitle.replacingOccurrences(of: " ", with: "")
+        guard let token = title.range(of: #"[가-힣]+[0-9]+캠프"#, options: .regularExpression) else { return true }
+        let namedCamp = String(title[token].dropLast(2))
+        let requested = camp.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
+        return namedCamp.hasSuffix(requested) || requested.hasSuffix(namedCamp)
+    }
+
+    var returnUnavailableReason: String? {
+        if returnMobileOptions.count == 1 && returnMobileOptions[0].contains("현장") {
+            return "이 캠프의 반품 송장 출력은 현장에서 요청하세요."
+        }
+        if returnIDEntry == nil || (branchEntry != nil && !hasReturnBranch) {
+            return "이 양식에는 반품 송장 출력에 필요한 기사 정보 입력란이 없습니다. 캠프에 요청 방법을 확인하세요."
+        }
+        return nil
     }
 
     private static func collectQuestions(_ value: Any, page: Int?, into output: inout [FormQuestion]) {
@@ -271,11 +342,9 @@ extension GoogleFormDefinition {
             }
             fields["entry.\(id)"] = value
         }
-        if let branchEntry {
-            guard !returnLabel || hasReturnBranch else {
-                throw NumberingError.message("이 캠프 양식에는 반품 송장 출력 선택지가 없습니다.")
-            }
-            try add(branchEntry, returnLabel ? branchReturnValue : branchNumberingValue, "요청 작업")
+        if returnLabel, let reason = returnUnavailableReason { throw NumberingError.message(reason) }
+        if let selectorID = returnLabel ? returnBranchEntry : branchEntry {
+            try add(selectorID, returnLabel ? branchReturnValue : branchNumberingValue, "요청 작업")
         }
         try add(returnLabel ? returnIDEntry : driverIDEntry, driver, "기사 정보")
         if !returnLabel {
@@ -294,6 +363,12 @@ extension GoogleFormDefinition {
             try add(mobileID, mobile, "모바일 캠프")
         }
 
+        for part in (fields["pageHistory"] ?? "").split(separator: ",") {
+            guard let page = Int(part), let ids = requiredEntries[page] else { continue }
+            guard ids.allSatisfy({ fields["entry.\($0)"] != nil }) else {
+                throw NumberingError.message("캠프 양식에 추가 필수 항목이 있습니다. 양식을 직접 열어 확인하세요.")
+            }
+        }
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
         func encode(_ s: String) throws -> String {
             guard let encoded = s.addingPercentEncoding(withAllowedCharacters: allowed) else {
