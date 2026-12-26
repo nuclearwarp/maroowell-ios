@@ -3,19 +3,23 @@ import Foundation
 struct WebSessionBridgePolicy {
     static let supabaseStorageKey = "sb-rgqerimdxkthkcewqbbe-auth-token"
 
+    static let origin = "https://maroowell.com"
+
     static func trustedURL(path raw: String) -> URL? {
-        guard var components = URLComponents(string: "https://maroowell.com") else { return nil }
-        let pieces = raw.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
-        let path = pieces.first.map(String.init) ?? "/"
-        guard path.hasPrefix("/"), !path.contains("..") else { return nil }
-        components.path = path
-        if pieces.count == 2 { components.percentEncodedQuery = String(pieces[1]) }
-        return components.url
+        guard raw.hasPrefix("/"), !raw.hasPrefix("//"), !raw.contains("\\"),
+              let url = URL(string: origin + raw), isTrusted(url),
+              !url.pathComponents.contains("..") else { return nil }
+        return url
     }
 
-    static func isTrusted(host: String?) -> Bool {
-        guard let host = host?.lowercased(), !host.isEmpty else { return false }
-        return host == "maroowell.com" || host.hasSuffix(".maroowell.com")
+    static func isTrusted(_ url: URL?) -> Bool {
+        guard let url,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.percentEncodedHost?.lowercased() == "maroowell.com",
+              components.user == nil, components.password == nil,
+              components.port == nil || components.port == 443 else { return false }
+        return true
     }
 
     static func bridgeJavaScript(payload: String) -> String {
@@ -24,12 +28,12 @@ struct WebSessionBridgePolicy {
         return """
         (function() {
           try {
-            const raw = \(quotedPayload);
+            if (window !== window.top || location.protocol !== "https:" ||
+                location.origin !== "\(origin)" || new URL(location.href).username ||
+                new URL(location.href).password) return;
             const key = \(quotedKey);
-            localStorage.setItem(key, raw);
-            sessionStorage.setItem(key, raw);
-            window.dispatchEvent(new StorageEvent('storage', { key: key, newValue: raw }));
-            document.dispatchEvent(new CustomEvent('maroowell-auth-ready'));
+            try { localStorage.removeItem(key); } catch (_) {}
+            if (sessionStorage.getItem(key) === null) sessionStorage.setItem(key, \(quotedPayload));
           } catch (_) {}
         })();
         """

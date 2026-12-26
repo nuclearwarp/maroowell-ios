@@ -110,6 +110,7 @@ struct KakaoMapWebView: UIViewRepresentable {
         controller.add(context.coordinator, name: "mapBridge")
 
         let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
         configuration.userContentController = controller
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
 

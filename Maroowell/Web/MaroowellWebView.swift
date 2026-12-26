@@ -76,6 +76,7 @@ private struct MaroowellEmbeddedWebView: View {
         Group {
             if let bridgePayload {
                 MaroowellWKWebView(path: path, bridgePayload: bridgePayload)
+                    .id(path)
             } else if let loadError {
                 ContentUnavailableView(
                     "페이지를 준비하지 못했습니다",
@@ -135,57 +136,17 @@ private struct MaroowellWKWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
+        configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
 
-        let storageKey = "sb-rgqerimdxkthkcewqbbe-auth-token"
-        let quotedPayload = Self.jsQuoted(bridgePayload)
-        let quotedKey = Self.jsQuoted(storageKey)
-        let bridgeScript = """
-        (function() {
-          try {
-            const raw = \(quotedPayload);
-            const key = \(quotedKey);
-            localStorage.setItem(key, raw);
-            sessionStorage.setItem(key, raw);
-          } catch (_) {}
-        })();
-        """
         configuration.userContentController.addUserScript(
-            WKUserScript(source: bridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            WKUserScript(source: WebSessionBridgePolicy.bridgeJavaScript(payload: bridgePayload),
+                         injectionTime: .atDocumentStart, forMainFrameOnly: true)
         )
-
-        let chromeScript = """
-        (function() {
-          function tune() {
-            try {
-              const path = (location.pathname.endsWith('/') ? location.pathname.slice(0, -1) : location.pathname) || '/';
-              let css = '';
-              if (path === '/zipcode_search') css += 'header .brand,header .titleGroup{display:none!important}header{min-height:44px!important;height:auto!important;padding:6px 10px!important}';
-              if (path === '/coupangRouteMap.html') css += '.title>a,.titleText{display:none!important}';
-              if (path === '/coupang_camp') css += '.topbar .logo,.topbar .titleText,#btnMap{display:none!important}.topbar{min-height:48px!important}';
-              if (path === '/coupang_camp_map') css += '.top .logo,.top .title{display:none!important}.app{grid-template-rows:48px 1fr!important}';
-              if (path === '/coupang_freshbag') css += '.top .brand{display:none!important}';
-              if (path === '/cleansing_history') css += '.top .logo,.top .title{display:none!important}';
-              let style = document.getElementById('mw-ios-embed-style');
-              if (!style) { style = document.createElement('style'); style.id = 'mw-ios-embed-style'; document.head.appendChild(style); }
-              style.textContent = css;
-            } catch (_) {}
-          }
-          // The web schedule page applies app_meta_upload preset by itself.
-          // Do not trigger a second manual sequence of clicks here.
-          function deepLink() {}
-          function boot() {
-            tune();
-            deepLink();
-            setTimeout(deepLink, 700);
-          }
-          if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
-        })();
-        """
         configuration.userContentController.addUserScript(
-            WKUserScript(source: chromeScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+            WKUserScript(source: WebSessionBridgePolicy.chromeJavaScript(),
+                         injectionTime: .atDocumentEnd, forMainFrameOnly: true)
         )
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
@@ -202,13 +163,11 @@ private struct MaroowellWKWebView: UIViewRepresentable {
         context.coordinator.load(path: path, in: webView)
     }
 
-    private static func jsQuoted(_ raw: String) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: [raw], options: []),
-              let json = String(data: data, encoding: .utf8),
-              json.count >= 2 else {
-            return "\"\""
-        }
-        return String(json.dropFirst().dropLast())
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.stopLoading()
+        webView.configuration.userContentController.removeAllUserScripts()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
@@ -251,7 +210,7 @@ private struct MaroowellWKWebView: UIViewRepresentable {
         }
 
         func load(path: String, in webView: WKWebView) {
-            guard let url = trustedURL(path: path) else { return }
+            guard let url = WebSessionBridgePolicy.trustedURL(path: path) else { return }
             loadedPath = path
             webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20))
         }
@@ -266,37 +225,26 @@ private struct MaroowellWKWebView: UIViewRepresentable {
                 return
             }
 
-            let scheme = url.scheme?.lowercased() ?? ""
-            if ["tel", "mailto"].contains(scheme) {
-                UIApplication.shared.open(url)
-                decisionHandler(.cancel)
-                return
-            }
-            guard scheme == "https" else {
-                decisionHandler(.cancel)
-                return
-            }
-            guard Self.isTrusted(host: url.host) else {
-                UIApplication.shared.open(url)
+            guard WebSessionBridgePolicy.isTrusted(url) else {
+                if navigationAction.targetFrame?.isMainFrame != false,
+                   navigationAction.navigationType == .linkActivated,
+                   ["https", "tel", "mailto"].contains(url.scheme?.lowercased() ?? ""),
+                   url.user == nil, url.password == nil {
+                    UIApplication.shared.open(url)
+                }
                 decisionHandler(.cancel)
                 return
             }
             decisionHandler(.allow)
         }
 
-        private func trustedURL(path raw: String) -> URL? {
-            guard var components = URLComponents(string: "https://maroowell.com") else { return nil }
-            let pieces = raw.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
-            let path = pieces.first.map(String.init) ?? "/"
-            guard path.hasPrefix("/") else { return nil }
-            components.path = path
-            if pieces.count == 2 { components.percentEncodedQuery = String(pieces[1]) }
-            return components.url
-        }
-
-        private static func isTrusted(host: String?) -> Bool {
-            guard let normalized = host?.lowercased() else { return false }
-            return normalized == "maroowell.com" || normalized.hasSuffix(".maroowell.com")
+        // Recheck the final URL after server redirects, before WebKit commits a document.
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            decisionHandler(WebSessionBridgePolicy.isTrusted(navigationResponse.response.url) ? .allow : .cancel)
         }
     }
 }

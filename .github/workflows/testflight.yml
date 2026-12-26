@@ -27,6 +27,12 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
+      - name: Test session origin policy
+        run: |
+          set -euo pipefail
+          swiftc Maroowell/Web/WebSessionBridgePolicy.swift Tests/WebSession/main.swift -o "$RUNNER_TEMP/test-session"
+          "$RUNNER_TEMP/test-session"
+
       - name: Install build tools
         run: brew install xcodegen imagemagick apktool
 
